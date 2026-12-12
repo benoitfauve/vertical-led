@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vertical LED</title>
+<meta name="description" content="An idea in progress.">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A single column of red LEDs, flickering"></canvas>
+<script>
+"use strict";
+// One column of red LEDs on black. It shows its picture one slice at a time, so the
+// picture appears only while the eye sweeps across the column. Rendered with WebGPU in
+// extended range where the browser and display allow it (red brighter than SDR white),
+// with Canvas 2D otherwise.
+
+const ROWS = 25;           // LEDs in the column
+const RATE = 122;          // slices a second
+const GLOW = 0.65;         // halo around a lit LED
+const HDR_BOOST = 8;       // lit LED brightness in extended range, 1 = SDR white
+
+// The picture: one 32-bit little-endian word per slice, bit r set when LED r (from the
+// top) is lit.
+const SLICES = (() => {
+  const b = Uint8Array.from(atob(
+    "AAAAAAAAAAAAAAAA////Af///wH///8B////Af///wH///8B/x8AAP//AAD8/wMA4P8fAID//wAA/P8BAOD/AQCA" +
+    "/wEA8P8BAP7/AcD/fwD4/w8A/v8BAP8/AAD/BwAA////Af///wH///8B////Af///wH+//8BAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP///wH///8B////Af///wH///8B/wcAAP8f" +
+    "AAD//wAA/P8HAOD/PwAA//8BAPj/AQDA/wEAgP8BAPD/AQD+/wHg/z8A/P8HAP//AAD/HwAA/wcAAP///wH///8B" +
+    "////Af///wH///8BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAD///8B////Af///wH///8B////Af8HAAD/HwAA//8AAPz/BwDg/z8AAP//AQD4/wEAwP8BAID/AQDw/wEA/v8B" +
+    "4P8/APz/BwD//wAA/x8AAP8HAAD///8B////Af///wH///8B////AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAACAAQAA8AEAAPwBAID/AQDw/wEA/P8BgP//APD/HwD8/w8A//8PAP+PDwD/gQ8A" +
+    "/4EPAP+PDwD//w8A/v8PAPD/HwCA//8AAP7/AQDw/wEAgP8BAAD+AQAA8AEAAIABAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAABAADgAQAA/AEAAP8BAOD/AQD8/wEA//8A4P8/APz/DwD+/w8A/58PAP+DDwD/gQ8A" +
+    "/48PAP//DwD+/w8A+P8PAMD/fwAA/v8BAPj/AQDA/wEAAP4BAAD4AQAAwAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAMABAADwAQAA/gEAwP8BAPD/AQD+/wHA/38A8P8PAP7/DwD/vw8A/48PAP+BDwD/gw8A" +
+    "/58PAP//DwD8/w8A4P8/AID//wEA/P8BAOD/AQCA/wEAAPwBAADgAQAAgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAA=="), (ch) => ch.charCodeAt(0));
+  return new Uint32Array(b.buffer);
+})();
+
+let canvas = document.getElementById("c");
+
+function layout() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  const pitch = Math.min((canvas.height * 0.6) / ROWS, canvas.width * 0.08);
+  return { cx: canvas.width / 2, top: (canvas.height - pitch * ROWS) / 2, pitch };
+}
+
+const WGSL = /* wgsl */ `
+// geo: centre x, top y, LED pitch, rows; misc: brightness, glow; bits.x: the slice
+struct U { geo: vec4f, misc: vec4f, bits: vec4u };
+@group(0) @binding(0) var<uniform> u: U;
+// The canvas shows rgba16float values as extended sRGB: light is computed linear, then encoded.
+fn encode(c: vec3f) -> vec3f {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, c <= vec3f(0.0031308));
+}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array(vec2f(-1.0, -3.0), vec2f(-1.0, 1.0), vec2f(3.0, 1.0));
+  return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let pitch = u.geo.z;
+  let dx = (pos.x - u.geo.x) / pitch;
+  if (abs(dx) > 3.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let fy = (pos.y - u.geo.y) / pitch;
+  let rows = i32(u.geo.w);
+  let red = vec3f(1.0, 0.02, 0.01);
+  var lit = vec3f(0.0);
+  var dark = 0.0;
+  for (var k = -2; k <= 2; k++) {
+    let r = i32(floor(fy)) + k;
+    if (r < 0 || r >= rows) { continue; }
+    let d = length(vec2f(dx, fy - (f32(r) + 0.5)));
+    let disc = 1.0 - smoothstep(0.30, 0.36, d);
+    if (((u.bits.x >> u32(r)) & 1u) == 1u) {
+      let core = mix(red, vec3f(1.0, 0.35, 0.3), 0.3 * (1.0 - smoothstep(0.0, 0.18, d)));
+      lit += core * disc + red * 0.55 * u.misc.y * exp(-d * d / (2.0 * 0.5 * 0.5));
+    } else {
+      dark += disc;
+    }
+  }
+  let c = lit * u.misc.x + red * dark * 0.012;
+  return vec4f(encode(c), 1.0);
+}
+`;
+
+const sliceBits = (i) => SLICES[i % SLICES.length];
+
+async function startGpu() {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) return null;
+  const device = await adapter.requestDevice();
+  const ctx = canvas.getContext("webgpu");
+  if (!ctx) return null;
+  let extended = false;
+  try {
+    ctx.configure({ device, format: "rgba16float", alphaMode: "opaque", toneMapping: { mode: "extended" } });
+    const cfg = ctx.getConfiguration ? ctx.getConfiguration() : null;
+    extended = !!(cfg && cfg.toneMapping && cfg.toneMapping.mode === "extended");
+  } catch {
+    ctx.configure({ device, format: "rgba16float", alphaMode: "opaque" });
+  }
+  const boost = extended ? HDR_BOOST : 1;
+
+  const module = device.createShaderModule({ code: WGSL });
+  const pipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format: "rgba16float" }] },
+    primitive: { topology: "triangle-list" },
+  });
+  const ubuf = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bind = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: ubuf } }],
+  });
+  let g = layout();
+  addEventListener("resize", () => { g = layout(); });
+
+  return function draw(i) {
+    const data = new ArrayBuffer(48);
+    new Float32Array(data, 0, 8).set([g.cx, g.top, g.pitch, ROWS, boost, GLOW, 0, 0]);
+    new Uint32Array(data, 32, 4).set([sliceBits(i), 0, 0, 0]);
+    device.queue.writeBuffer(ubuf, 0, data);
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: ctx.getCurrentTexture().createView(),
+        clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store",
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bind);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  };
+}
+
+function start2d() {
+  let ctx = canvas.getContext("2d");
+  if (!ctx) {   // the canvas already holds a WebGPU context: use a fresh one
+    const fresh = canvas.cloneNode();
+    canvas.replaceWith(fresh);
+    canvas = fresh;
+    ctx = canvas.getContext("2d");
+  }
+  let g = layout();
+  addEventListener("resize", () => { g = layout(); });
+  return function draw(i) {
+    const bits = sliceBits(i);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (let r = 0; r < ROWS; r++) {
+      const cy = g.top + (r + 0.5) * g.pitch;
+      if ((bits >> r) & 1) {
+        const glow = ctx.createRadialGradient(g.cx, cy, 0, g.cx, cy, g.pitch * 1.2);
+        glow.addColorStop(0, `rgba(255,20,10,${Math.min(1, 0.55 * GLOW)})`);
+        glow.addColorStop(1, "rgba(255,20,10,0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(g.cx - g.pitch * 1.2, cy - g.pitch * 1.2, g.pitch * 2.4, g.pitch * 2.4);
+        ctx.fillStyle = "#ff1a0d";
+      } else {
+        ctx.fillStyle = "#1c0202";
+      }
+      ctx.beginPath();
+      ctx.arc(g.cx, cy, g.pitch * 0.33, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+}
+
+// The clock picks the slice: RATE slices a second, whatever the display's frame rate.
+function run(draw) {
+  const t0 = performance.now();
+  (function frame(now = t0) {
+    draw(Math.floor((Math.max(0, now - t0) / 1000) * RATE));   // a frame's time can precede t0 slightly
+    requestAnimationFrame(frame);
+  })();
+}
+
+startGpu()
+  .catch(() => null)
+  .then((draw) => run(draw || start2d()));
+</script>
+</body>
+</html>
